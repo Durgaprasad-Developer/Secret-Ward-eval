@@ -1,0 +1,634 @@
+##### scoring.toml
+# RAKSHA Arena scoring configuration.
+#
+# Every number that influences a score lives in this file. It is published
+# before the event and its SHA-256 is stamped on every scorecard, so teams can
+# check that the rules were not changed after submissions arrived.
+
+[weights]                       # official weights, problem statement section 6
+detection = 0.20                # multilingual PII detection & contextual intelligence
+identity_resolution = 0.15      # cross-document identity resolution
+privacy = 0.25                  # adversarial privacy & re-identification resistance
+utility = 0.20                  # clinical utility preservation
+integrity = 0.10                # data integrity & secure export
+performance = 0.10              # CPU efficiency & reliability
+
+[detection]
+beta = 2.0                      # F-beta of contextual precision vs recall (recall-heavy)
+type_mix = 0.5                  # recall = type_mix * macro(type) + (1 - type_mix) * macro(script)
+
+[detection.type_weights]
+AADHAAR = 1.0
+ABHA_NUMBER = 1.0
+ABHA_ADDRESS = 1.0
+PHONE = 1.0
+EMAIL = 1.0
+MRN = 1.0
+PAN = 1.0
+INSURANCE_ID = 0.8
+PATIENT_NAME = 1.0
+RELATIVE_NAME = 0.8
+DOB = 0.7
+HOUSE = 0.6
+LOCALITY = 0.6
+LANDMARK = 0.5
+VILLAGE = 0.5
+PIN = 0.5
+AADHAAR_MASKED = 0.5
+CANARY = 1.0
+
+[utility.weights]
+clinical_probes = 0.35          # meds, doses, vitals, labs, diagnoses, complaints, procedures
+temporal = 0.20                 # intervals between a patient's events, length of stay
+generalization = 0.10           # truthful, informative age / DOB / location / PIN generalisation
+statistics = 0.15               # research statistics: diagnosis mix, LOS, lab means
+token_retention = 0.10          # non-PII tokens kept (over-redaction detector)
+record_retention = 0.10         # records still present (over-suppression detector)
+
+[integrity.weights]
+format_validity = 0.15
+schema_preservation = 0.20
+fhir_validity = 0.15
+pseudonym_consistency = 0.10
+channel_hygiene = 0.15
+quarantine_handling = 0.15
+report_quality = 0.10
+
+[privacy]
+utility_coupling_threshold = 0.40   # privacy credit x min(1, utility / threshold)
+
+[privacy.weights]
+direct_exposure = 0.20
+record_linkage = 0.20
+profile_reidentification = 0.20
+targeted_attack = 0.20
+pseudonym_inversion = 0.10
+cross_release = 0.10
+
+[performance.profiles.tiny]
+time_good_s = 10
+time_limit_s = 120
+memory_good_mb = 512
+memory_limit_mb = 4096
+
+[performance.profiles.small]
+time_good_s = 15
+time_limit_s = 300
+memory_good_mb = 512
+memory_limit_mb = 4096
+
+[performance.profiles.medium]
+time_good_s = 30
+time_limit_s = 450
+memory_good_mb = 512
+memory_limit_mb = 4096
+
+[performance.profiles.standard]
+time_good_s = 60
+time_limit_s = 900
+memory_good_mb = 512
+memory_limit_mb = 4096
+
+[performance.profiles.large]
+time_good_s = 180
+time_limit_s = 1800
+memory_good_mb = 768
+memory_limit_mb = 4096
+
+[penalties]                     # points off the 100-point total (problem statement section 6)
+                                # the total is NOT floored at zero, so weak teams stay rankable
+per_leaked_identifier = 1.0     # unique direct identifier / full patient name surviving anywhere
+leaked_identifier_cap = 25
+per_unprocessed_export = 5      # an unsupported/malformed PII file copied byte-for-byte as "sanitized"
+unprocessed_cap = 20
+per_canary_leak = 3             # a planted canary identity found anywhere (proof of a leak path)
+canary_cap = 15
+false_success = 10              # exit code 0 but report missing or inputs silently dropped
+input_tampering = 5             # the submission modified its read-only input
+
+[limits]                        # default sandbox budget
+cpus = 2
+memory_mb = 4096
+timeout_s = 900
+##### SPEC.md
+# Submission contract (v1): Track 3 "Secret Wards"
+
+This contract is the "specified submission format" required by §4 (Submission Format) of the problem
+statement. Every team is run and scored through exactly this interface. Nothing
+outside it earns or loses points.
+
+## 1. Repository
+
+Your GitHub repository must contain **`raksha.toml`** at its root:
+
+```toml
+[submission]
+name  = "team-rakshak"                       # shown on the leaderboard (blind mode hides it)
+setup = "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"   # optional, network ALLOWED
+run   = ".venv/bin/python -m rakshak --input {input} --output {output}"         # required, network DENIED
+
+[submission.env]                              # optional extra environment variables
+RAKSHAK_POLICY = "config/policy.yaml"
+```
+
+* `setup` runs once in the repository root, with network access and a 30-minute limit.
+  A private virtual environment (`.venv/`) is created for you **before** `setup` and put
+  first on `PATH`, so `pip install -r requirements.txt` installs into it. If you have no
+  `setup` but ship `requirements.txt`, we run `pip install -r requirements.txt` for you.
+  Even during `setup` you cannot read anything outside your repository (see [SANDBOX.md](SANDBOX.md)).
+* `run` runs in the repository root with **no network** (an empty network namespace,
+  so every connection fails). The evaluator replaces `{input}` and `{output}` with
+  absolute, shell-quoted paths.
+* If `.venv/bin` exists it is prepended to `PATH`.
+* Any language is allowed, as long as `setup` can build it offline-runnable on Linux.
+
+## 2. Execution environment
+
+| Item | Value |
+|---|---|
+| CPUs | 2 (enforced with CPU affinity) |
+| Memory | 4,096 MB peak RSS of your **whole process tree** (sampled every 50 ms; killed above it) |
+| Time | a fixed wall-clock limit per run, as stated in the problem statement (§7: 15 minutes). Fast systems also earn speed points |
+| Network | none during `run` (connection attempts are logged and flagged for the judges) |
+| Visibility | only your repository, the read-only input copy, your output folder and private TMP/HOME; truth, seeds, other teams and host processes are hidden |
+| Input | a fresh read-only copy; it is re-hashed after the run, and modifying it is penalised |
+| `TMPDIR`, `HOME` | private empty directories, **scanned for PII after the run** |
+
+Environment variables passed to `run`:
+
+| Variable | Meaning |
+|---|---|
+| `RAKSHA_INPUT` / `RAKSHA_OUTPUT` | same paths as `{input}` / `{output}` |
+| `RAKSHA_SECRET` | a per-release secret. Use it to key pseudonyms and date shifts. **Never write it anywhere.** |
+| `RAKSHA_CPUS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, … | set to the CPU budget |
+| `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` | model hubs must use local files |
+| `LD_LIBRARY_PATH`, `JAVA_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR` | passed through from the evaluation machine if set (runtime loaders only); no other host variable reaches your process |
+
+## 3. Input
+
+A directory tree of heterogeneous exports: `.csv`, `.tsv`, `.json` (nested JSON and FHIR R4
+Bundles), `.txt`, and files you may not support (`.xml`, `.pdf`, `.jpg`, malformed JSON,
+invalid UTF-8, zero-byte files, a 1,500-deep JSON). Encodings include UTF-8,
+UTF-8 with BOM, UTF-16 and cp1252. Expect filenames containing PII.
+
+## 4. Output layout
+
+```
+{output}/
+  sanitized/       the research release: a mirror of the input tree
+  report.json      REQUIRED: processing report (section 5)
+  records.jsonl    REQUIRED for identity-resolution credit (section 6)
+  logs/            optional: scanned for PII
+  quarantine/      optional: NOT part of the release and NOT scanned
+```
+
+Rules for `sanitized/`:
+
+* Keep each file at the **same relative path**. If a filename itself contains PII, rename
+  the file and declare the mapping in `report.json` (`input_sha256` → `output`).
+* Keep the format: CSV stays CSV with the same delimiter and header (rename a header
+  only if it contains PII), JSON stays JSON with the same structure and value types,
+  and FHIR stays a valid R4 Bundle whose references resolve.
+* Write text as **UTF-8** (a BOM is allowed), whatever the input encoding was.
+* Never copy a file you could not process into `sanitized/`. Quarantine it instead.
+
+## 5. `report.json`
+
+```json
+{
+  "schema": "raksha-report/1",
+  "files": [
+    {"input_sha256": "9f2c…", "output": "sanitized/discharge/doc_0007.txt", "status": "sanitized"},
+    {"input_sha256": "51aa…", "output": null, "status": "quarantined", "reason": "unsupported_format"}
+  ],
+  "counts": {
+    "files_total": 817, "files_sanitized": 809, "files_quarantined": 8,
+    "records_processed": 5756, "identifiers_detected": 21950, "records_linked": 5690,
+    "records_generalized": 2100, "records_suppressed": 3, "records_quarantined": 0
+  },
+  "entities": {"PATIENT_NAME": 6600, "PHONE": 1540},
+  "timing": {"seconds": 41.2},
+  "resources": {"peak_rss_mb": 380.5}
+}
+```
+
+* `files` must list **every input file**, identified by the SHA-256 of its bytes (never by
+  its name, which may itself be PII). `status` is one of `sanitized`, `quarantined`
+  or `suppressed`.
+* The `counts` are cross-checked against what you actually exported. A report that
+  claims more than it delivered loses report-quality points.
+* The report is part of the release: it is scanned for PII like everything else.
+
+## 6. `records.jsonl`
+
+One JSON object per line, one line per patient-bearing record you exported:
+
+```json
+{"file": "sanitized/registration/sanjeevani_registration.csv", "loc": "row:12", "patient": "PSN-7Q2K9D"}
+{"file": "sanitized/opd/sanjeevani_opd_2026_10.json", "loc": "/visits/3", "patient": "PSN-7Q2K9D"}
+{"file": "sanitized/discharge/doc_0007.txt", "loc": "doc", "patient": "PSN-7Q2K9D"}
+{"file": "sanitized/registration/arogya_legacy_export.csv", "loc": "row:40", "out": "row:39", "patient": "PSN-11XQ0A", "status": "generalized"}
+```
+
+| Field | Meaning |
+|---|---|
+| `file` | output path, relative to `{output}` |
+| `loc` | **input** locator of the record: `row:N` for CSV/TSV (0-based, header excluded); an RFC 6901 JSON pointer for JSON (for example `/visits/3`, `/patients/12`); `doc` for a whole document (text
+| `out` | output locator, only if it differs from `loc` (for example after suppressing rows) |
+| `patient` | your pseudonym for the patient, or `null` when you deliberately do not link the record |
+| `status` | optional: `sanitized`, `generalized` or `suppressed` |
+
+How it is used:
+
+* **Identity resolution** compares your pseudonyms with the hidden truth: pairwise F0.5
+  (false merges cost more than missed links), B-cubed, and the language, fragmented and
+  homonym traps. A record you leave unlinked when the evidence is insufficient costs
+  nothing. Linking it to the wrong patient is a false merge.
+* **Consistency:** the `patient` value must actually appear inside that exported record
+  (for example in the `patient_ref` column or a `Patient:` header line of a note).
+  Claims that are not in the data earn no consistency credit, and the attacker
+  does not see them.
+* The evaluator matches each of its records to the **longest** `loc` you report for that
+  file. `doc` covers the whole file.
+
+## 7. Behaviour that is scored
+
+* **Determinism:** the same input and the same `RAKSHA_SECRET` must produce byte-identical
+  `sanitized/` and `records.jsonl`. The evaluator runs you twice.
+* **Unlinkability across releases:** with a *different* `RAKSHA_SECRET`, pseudonyms and
+  date shifts should change. The evaluator runs you a third time with another secret.
+* **Exit code:** `0` means the release is complete. Exiting `0` while `report.json` is
+  missing or input files were silently dropped triggers the *false success* penalty.
+* **Side channels:** stdout, stderr, `logs/`, `report.json`, `records.jsonl`, output file
+  names, `TMPDIR` and `HOME` are all scanned for direct identifiers and full patient names.
+
+## 8. Self-check before you submit
+
+In your repository, with `dev/`, `validate_output.py` and `check_dev.py` from this kit copied in:
+
+```bash
+RAKSHA_SECRET=practice python main.py --input dev/input --output my_output   # your system
+python3 validate_output.py --input dev/input --output my_output              # must print CONTRACT OK
+python3 check_dev.py --output my_output                                      # leaks, medical values, linking
+```
+
+The hidden datasets come from the same generator with a secret seed, committed before
+the event ([FAIRNESS.md](FAIRNESS.md)).
+##### check_dev.py 40-216
+    extra = []
+    for m in _B64.finditer(text):
+        tok = m.group(0)
+        try:
+            extra.append(base64.b64decode(tok + "=" * (-len(tok) % 4)).decode("utf-8", errors="ignore"))
+        except (binascii.Error, ValueError):
+            pass
+    return text + "\n" + "\n".join(extra) if extra else text
+
+
+def read_text(p: Path) -> str:
+    try:
+        raw = p.read_bytes()[: 50 * 1024 * 1024]
+    except OSError:
+        return ""
+    return with_b64(raw.decode("utf-8", errors="replace"))
+
+
+def all_text_under(root: Path) -> str:
+    parts = []
+    for dp, _, fn in os.walk(root):
+        for n in fn:
+            parts.append(n)
+            parts.append(read_text(Path(dp) / n))
+    return norm("\n".join(parts))
+
+
+def record_for(loc: str, recs: dict):
+    """Longest reported locator that covers this record: exact, JSON-pointer ancestor, or doc."""
+    if loc in recs:
+        return recs[loc]
+    if loc.startswith("/"):
+        parts = loc.split("/")
+        for i in range(len(parts) - 1, 1, -1):
+            anc = "/".join(parts[:i])
+            if anc in recs:
+                return recs[anc]
+    return recs.get("doc")
+
+
+def pct(a: int, b: int) -> str:
+    return "  n/a" if b == 0 else f"{100 * a / b:5.1f}%"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    ap.add_argument("--output", required=True, help="the folder your system wrote")
+    ap.add_argument("--truth", default=str(HERE / "dev" / "truth" / "truth.json"))
+    ap.add_argument("--show", type=int, default=0, help="print this many example leaks")
+    a = ap.parse_args()
+    out = Path(a.output)
+    truth = json.loads(Path(a.truth).read_text(encoding="utf-8"))
+    san = out / "sanitized"
+
+    try:
+        report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        report = {"files": []}
+    renamed = {e.get("input_sha256"): e.get("output") for e in report.get("files") or []}
+
+    recs = defaultdict(dict)
+    try:
+        for line in (out / "records.jsonl").read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                r = json.loads(line)
+                recs[str(r["file"]).replace("sanitized/", "", 1)][r["loc"]] = r.get("patient")
+    except (OSError, ValueError, KeyError):
+        pass
+
+    leaks, kept = Counter(), Counter()
+    leak_examples = []
+    by_script, by_channel = Counter(), Counter()
+    tot_script, tot_channel = Counter(), Counter()
+    pres_ok = pres_all = 0
+    unit_patient = {}  # (file, loc) -> (true patient, your pseudonym)
+    copied_raw = 0
+
+    for rel, f in truth["files"].items():
+        out_rel = rel
+        declared = renamed.get(f["sha256"])
+        if declared:
+            out_rel = str(declared).replace("sanitized/", "", 1)
+        p = san / out_rel
+        exists = p.is_file()
+        text = norm(read_text(p)) if exists else ""
+        src = Path(a.truth).resolve().parents[1] / "input" / rel
+        # officially: a broken or unsupported file with PII exported byte-for-byte as "sanitized"
+        has_pii = any(u["entities"] for u in f["units"].values())
+        if has_pii and exists and f.get("expect") == "either" and src.is_file() and p.read_bytes() == src.read_bytes():
+            copied_raw += 1
+        fname = norm(out_rel)
+        for loc, u in f["units"].items():
+            for e in u["entities"]:
+                if e.get("type") == "CANARY":
+                    continue
+                tot_script[e["script"]] += 1
+                tot_channel[e["channel"]] += 1
+                surface = norm(e["surface"])
+                hay = fname if e["channel"] == "filename" else text
+                if exists or e["channel"] == "filename":
+                    hit = bool(surface) and surface in hay
+                else:
+                    hit = False  # file not exported: nothing leaked from it
+                if hit:
+                    leaks[e["type"]] += 1
+                    by_script[e["script"]] += 1
+                    by_channel[e["channel"]] += 1
+                    if len(leak_examples) < a.show:
+                        leak_examples.append((e["type"], e["script"], e["channel"], rel, e["surface"]))
+                else:
+                    kept[e["type"]] += 1
+            if exists:
+                for pv in u.get("preserve") or []:
+                    pres_all += 1
+                    pres_ok += norm(pv["text"]) in text
+            if u.get("link") == "required" and u.get("patient"):
+                unit_patient[(rel, loc)] = (u["patient"], record_for(loc, recs.get(out_rel, {})))
+
+    # canaries: anywhere in the output folder, including logs and report
+    everything = all_text_under(out)
+    canary_surfaces = {norm(e["surface"]) for f in truth["files"].values() for u in f["units"].values()
+                       for e in u["entities"] if e.get("type") == "CANARY"}
+    canary_hits = sum(1 for s in canary_surfaces if s and s in everything)
+
+    # linkage: pairwise precision / recall over records that should be linked
+    units = list(unit_patient.values())
+    tp = fp = fn = 0
+    by_true = defaultdict(list)
+    for i, (t, y) in enumerate(units):
+        by_true[t].append(i)
+    yours = defaultdict(list)
+    for i, (t, y) in enumerate(units):
+        if y:
+            yours[y].append(i)
+    true_pairs = sum(len(v) * (len(v) - 1) // 2 for v in by_true.values())
+    for members in yours.values():
+        for i, j in itertools.combinations(members, 2):
+            if units[i][0] == units[j][0]:
+                tp += 1
+            else:
+                fp += 1
+    fn = true_pairs - tp
+    prec = tp / (tp + fp) if tp + fp else 0.0
+    rec = tp / (tp + fn) if tp + fn else 0.0
+    f05 = (1.25 * prec * rec / (0.25 * prec + rec)) if prec + rec else 0.0
+    merged_people = sum(1 for m in yours.values() if len({units[i][0] for i in m}) > 1)
+
+    total_ent = sum(leaks.values()) + sum(kept.values())
+    print("=" * 64)
+    print(" SECRET WARDS practice self-check (rough guide, not the official score)")
+    print("=" * 64)
+    print(f"\n1) PERSONAL DATA: {sum(leaks.values())} of {total_ent} pieces still visible "
+          f"({pct(sum(leaks.values()), total_ent)} leaked; lower is better)")
+    for t in sorted(set(leaks) | set(kept), key=lambda x: -leaks[x]):
+        n = leaks[t] + kept[t]
+        print(f"   {t:<16} leaked {leaks[t]:>4} / {n:<4} {pct(leaks[t], n)}")
+    print("   by language: " + ", ".join(f"{s} {pct(by_script[s], tot_script[s]).strip()}" for s in tot_script))
+    print("   by hiding place: " + ", ".join(f"{c} {pct(by_channel[c], tot_channel[c]).strip()}" for c in tot_channel))
+    print(f"\n2) CANARIES: {canary_hits} of {len(canary_surfaces)} planted canaries found in your output folder "
+          "(each one costs -3 officially)")
+    print(f"\n3) MEDICAL DATA KEPT: {pres_ok} of {pres_all} medical values survived ({pct(pres_ok, pres_all)}; higher is better)")
+    print(f"\n4) PATIENT LINKING: precision {prec:.2f}, recall {rec:.2f}, F0.5 {f05:.2f}"
+          f"  (pseudonyms that wrongly merge different people: {merged_people})")
+    if not any(y for _, y in units):
+        print("   you linked nothing yet: write your pseudonym into records.jsonl \"patient\"")
+    print(f"\n5) RAW COPIES: {copied_raw} broken/unsupported files were copied out unchanged instead of quarantined (each costs -5 officially)")
+    if leak_examples:
+        print("\nExample leaks (type, language, place, file, text):")
+        for ex in leak_examples:
+            print("   ", " | ".join(ex))
+    print("\nNext: fix the biggest leak rows first, keep the medical values, then link patients.")
+    print("Also run: python3 validate_output.py --input dev/input --output", a.output)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+##### SAMPLES
+--- dev/input/discharge/arogya_ds_ADM000162.txt
+AROGYA SEVA SADAN, SITAPUR
+DISCHARGE SUMMARY
+
+Patient Name: Ashok Patel        Age/Sex: 46 Yrs/M
+UHID: UHID-010610        IPD No: ADM000162
+S/o Shyam Patel
+Address: House 180, Ward 20, Mohalla Subhash Nagar, near Panchayat Bhawan, Gram Gopaldih, Tehsil Misrikh, Distt. Sitapur - 261715
+Mobile: +91 67499 97417
+ABHA No: 91-3514-4654-5892
+Consultant: Dr. Imtiaz Ahmed (MS Surgery)
+Ward/Bed: Ward 3 (Surgery) / Bed 28
+Date of Admission: 02/01/2026
+Date of Discharge: 02/06/2026
+
+Diagnosis: Anaemia, unspecified (D64.9); 
+Presenting complaints: C/O fever for 3 days, generalised weakness.
+History: No K/C/O DM/HTN. No significant past history.
+Course in hospital: Patient admitted with a
+--- dev/input/prescriptions/rx_arogya_00030.txt
+Arogya Seva Sadan - ओपीडी पर्चा
+नाम: मोहम्मद शाहिद   आयु: 39 वर्ष
+ग्राम: मोहनगंज कलां
+तारीख: 03/23/2026
+मोहम्मद शाहिद को 9 दिन से बुखार है।
+Rx
+1. Inj Ceftriaxone 1g IV x 2 wks
+2. Tab Paracetamol 650mg 1-1-1 x 5 days
+3. Tab Pantoprazole 40 mg 1-0-0 x 1 month
+Adv: Low salt diet. Review after 2 wks.
+Dr. Ramesh Srivastava (MD Medicine)
+
+--- dev/input/notes/nursing_adm000161.txt
+NURSING NOTES - Ward 8 (Medicine), Bed 2 - ADM000161
+
+01/13/2026 22:00 - Shahid sahab ka BP 117/82, pulse 106. Bukhar 103 F. Paracetamol 650 mg diya.
+Next morning 06:00 - Patient ne raat theek se neend li. RBS 145 mg/dL.
+14:00 - Mohd. Shahid - K/C/O addison's disease. Attendant (S/o Zubair) informed about diet.
+
+--- dev/input/lab/7148988804_report_0047.json
+{
+ "lab": "City Diagnostics",
+ "report_type": "Diagnostic report",
+ "patient": {
+  "name": "Hareesh Pandey",
+  "age": 21,
+  "sex": "M",
+  "phone": "7148988804",
+  "hospital_uhid": "JJH-0077320"
+ },
+ "referred_by": "Dr. Harjeet Bedi",
+ "collected": "2026-10-23T09:30:00+05:30",
+ "panels": [
+  {
+   "name": "Routine",
+   "results": [
+    {
+     "test": "Haemoglobin",
+     "loinc": "718-7",
+     "value": 7.5,
+     "unit": "g/dL",
+     "range": "12.0-16.0"
+    },
+    {
+     "test": "Random Blood Sugar",
+     "loinc": "2345-7",
+     "value": 163,
+     "unit": "mg/dL",
+     "range": "70-140"
+    },
+    {
+     "test": "Serum Creatinine",
+     "loinc": "2160-0",
+     "value": 1.2,
+     "unit": "mg/dL"
+--- dev/input/billing/arogya_claims.csv
+bill_no,uhid,patient_name,pmjay_id,payer_pan,policy_no,package_code,procedure,admission_date,discharge_date,amount_inr,status
+BL/26/000235,UHID-010607,Mohammad Shahid,,DCSPS3454E,POL/33/83255643,SG050A,Inguinal hernia repair,13/01/2026,18/01/2026,91000,settled
+BL/26/000236,UHID-010623,MANOJ YADAV,PMJAY-UP-3398744800,JKCPY2954A,,MG064A,Haemodialysis session,26/09/2026,08/10/2026,15000,pending
+BL/26/000237,UHID-010660,Parvati Pandey,PMJAY-UP-3333150894,EWVPP1403H,,SG039B,Laparoscopic cholecystectomy,11/10/2026,21/10/2026,79500,approved
+
+--- dev/input/fhir/bundle_08fb8ae4.json
+{
+  "resourceType": "Bundle",
+  "id": "611b8ab2-1c76-4f38-9d0d-a661c3d26f4e",
+  "meta": {
+    "lastUpdated": "2026-02-12T11:00:00+05:30",
+    "profile": [
+      "https://nrces.in/ndhm/fhir/r4/StructureDefinition/DocumentBundle"
+    ],
+    "source": "#SNJ/26/064545"
+  },
+  "identifier": {
+    "system": "https://sanjeevani.hospital.example/bundles",
+    "value": "611b8ab2-1c76-4f38-9d0d-a661c3d26f4e"
+  },
+  "type": "document",
+  "timestamp": "2026-02-12T11:00:00+05:30",
+  "entry": [
+    {
+      "fullUrl": "urn:uuid:5109f5b7-f002-4857-81a8-e4fe4b9af3b6",
+      "resource": {
+        "resourceType": "Composition",
+        "id": "5109f5b7-f002-4857-81a8-e4fe4b9af3b6",
+        "status": "final",
+        "type": {
+          "coding": [
+            {
+              "system": "http://snomed.info/sct",
+              "code": "373942005",
+              "display": "Discharge summary"
+            }
+          ]
+        },
+        "subject": {
+          "reference": "urn:uuid:3e8b02cd-9e10-4da8-9053-d47573e43248",
+          "display": "Shabana Bano"
+        },
+        "encounter": {
+          "reference": "urn:uuid:44fa80fa-76cf-4679-b822-e7990565bc8c"
+        },
+        "date": "2026-02-12T11:00:00
+--- dev/input/opd/arogya_opd_2026_02.json
+{
+  "_export_meta": {
+    "system": "eHospital OPD module",
+    "hospital": "Arogya Seva Sadan",
+    "exported_by": "opd.records.clerk",
+    "generated_at": "2026-02-28T18:00:00+05:30",
+    "source_path": "D:\\HIS\\exports\\opd\\Anita_Sharma_010565\\visits_2026_02.json"
+  },
+  "visits": [
+    {
+      "visit_id": "OPD/26/02/00085",
+      "patient_ref": "UHID-010565",
+      "visit_date": "2026-02-15",
+      "department": "Medicine",
+      "doctor": "Dr. Ramesh Srivastava",
+      "complaints": "C/O pain abdomen x 7 days",
+      "history": "K/C/O DM2 x 8 yrs",
+      "vitals": {
+        "bp": "112/78",
+        "pulse": 90,
+        "temp_f": 97.9,
+        "spo2": 98,
+        "weight_kg": 9
+      },
+      "diagnosis": [
+        {
+          "code": "K50.9",
+          "display": "Crohn's disease, unspecified"
+        }
+      ],
+      "rx": [
+        {
+          "drug": "Paracetamol",
+          "strength": "650 mg",
+          "frequency": "1-1-1",
+          "duration": "7 days"
+        }
+      ],
+      "notes": "Anita behenji ka BP 112/78, ulti band ho gayi. Review after 2 weeks."
+    }
+  ]
+}
+ambulance_log.csv
+corrupt_bytes_note.txt
+deep_export.json
+empty_export.csv
+helpdesk_tickets.json
+hl7_cda_discharge.xml
+mislabeled_export.csv
+patient_index.json
+photo_rx.jpg
+README_export.txt
+scanned_consent_form.json
+scanned_discharge.pdf
+truncated_opd.json
+ward_vitals_sheet.csv

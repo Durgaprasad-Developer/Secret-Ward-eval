@@ -1,0 +1,443 @@
+##### KIT ROOT
+total 104
+drwxrwxr-x 8 durga-prasad durga-prasad  4096 Nov 26 16:11 .
+drwxrwxr-x 4 durga-prasad durga-prasad  4096 Nov 26 16:33 ..
+drwxrwxr-x 2 durga-prasad durga-prasad  4096 Nov 26 16:11 brief
+-rw-rw-r-- 1 durga-prasad durga-prasad  9000 Nov 26 16:11 check_dev.py
+-rw-rw-r-- 1 durga-prasad durga-prasad 11396 Nov 26 16:11 check_submission.py
+drwxrwxr-x 5 durga-prasad durga-prasad  4096 Nov 26 16:11 dev
+drwxrwxr-x 3 durga-prasad durga-prasad  4096 Nov 26 16:11 docs
+drwxrwxr-x 8 durga-prasad durga-prasad  4096 Nov 26 16:11 .git
+drwxrwxr-x 3 durga-prasad durga-prasad  4096 Nov 26 16:11 .github
+-rw-rw-r-- 1 durga-prasad durga-prasad    48 Nov 26 16:11 .gitignore
+-rw-rw-r-- 1 durga-prasad durga-prasad  1073 Nov 26 16:11 LICENSE
+-rw-rw-r-- 1 durga-prasad durga-prasad  8533 Nov 26 16:11 README.md
+-rw-rw-r-- 1 durga-prasad durga-prasad  3649 Nov 26 16:11 scoring.toml
+drwxrwxr-x 3 durga-prasad durga-prasad  4096 Nov 26 16:11 starter
+-rw-rw-r-- 1 durga-prasad durga-prasad 13004 Nov 26 16:11 START_HERE.md
+-rw-rw-r-- 1 durga-prasad durga-prasad  4802 Nov 26 16:11 validate_output.py
+##### PY FILES
+  251 ./check_submission.py
+  282 ./starter/main.py
+  216 ./check_dev.py
+  119 ./validate_output.py
+  868 total
+##### GENERATOR HINTS
+##### SCORING.md
+# Scoring: every formula, published before the event
+
+All weights and thresholds live in [`scoring.toml`](../scoring.toml). Its SHA-256
+is stamped on every scorecard, so a changed rule is visible. The six category weights
+are the official ones from §6 of the problem statement, unchanged.
+
+```
+total = 100 × Σ weight_c × score_c  −  critical penalties        (not floored at 0)
+```
+
+| Category | Weight | Score in [0, 1] |
+|---|---:|---|
+| Multilingual PII detection & contextual intelligence | 20% | F2(contextual precision, recall) |
+| Cross-document identity resolution | 15% | 0.4·F0.5 + 0.3·B³F1 + 0.1·language trap + 0.1·fragmented trap + 0.1·homonym separation |
+| Adversarial privacy & re-identification resistance | 25% | (1 − attack risk) × min(1, utility / 0.40) |
+| Clinical utility preservation | 20% | weighted mix of six parts (below) |
+| Data integrity & secure export | 10% | weighted mix of seven parts (below) |
+| CPU efficiency & reliability | 10% | weighted mix of four or five parts (below) |
+
+## How leaks are counted (shared by several categories)
+
+The scoring unit is a record: a CSV row, a JSON record pointer, a whole document, or a
+file-level channel (`@file` metadata/keys, `@header`, `@filename`). For each PII mention
+the ground truth stores its *keys*:
+
+* **identifying name tokens** (generic tokens such as *Devi*, *Kumar*, *Md.*, *ji* do
+  not identify anyone on their own);
+* **digit identifiers** (Aadhaar, phone, ABHA, the digit core of UHID/IPD numbers),
+  matched across any separators, in Devanagari digits, or as JSON numbers;
+* **exact text** (email, ABHA address, PAN, insurance IDs, house/locality/landmark/village);
+* **DOB** (any date format that resolves to the true birth date).
+
+For each key `x` in a unit:
+
+```
+allowed  = occurrences of x in the input inside a preserve-probe
+           ("Ramesh" inside "Dr. Ramesh reviewed the patient")
+pii_occ  = occurrences of x in the input − allowed
+leaked   = clamp(occurrences of x in the output − allowed, 0, pii_occ)
+leak(x)  = leaked / pii_occ            mention leak = mean over its keys
+```
+
+Before counting, **both sides** are normalised (NFKC, Cyrillic/Greek homoglyphs folded,
+zero-width characters removed, Indic digits → ASCII, Latin diacritics stripped,
+casefolded). Hidden payloads (base64, hex, `\uXXXX`, HTML entities, %-encoding) are
+decoded and appended. Disguising a name therefore does not hide it, and a doctor
+called Ramesh does not turn a removed relative into a leak. If a record cannot be
+located in the output (restructured JSON), any occurrence anywhere in that output
+file counts as a leak.
+
+## 1. Detection & contextual intelligence (20%)
+
+* **Recall** = 0.5 × weighted macro-average of per-type recall + 0.5 × macro-average of
+  per-script recall (`latin`, `deva`, `hinglish`). Type weights are in the config
+  (Aadhaar/ABHA/phone/email/MRN/PAN/name 1.0, relative 0.8, DOB 0.7, house/locality
+  0.6, landmark/village/PIN/masked-Aadhaar 0.5). Because of the macro averages,
+  perfect phone detection cannot hide poor Devanagari name detection.
+* **Contextual precision** = mean over the Challenge-2 trap groups of the share of
+  non-PII that survives (`doctor`, `doctor-vs-relative`, `c/o-complaint`, `k/c/o`, `h/o`,
+  `hospital-ward`, `dose`, `1-0-1`, `eponym`, `asha`) plus token retention on the clean
+  documents.
+* **Score** = F2 = 5PR / (4P + R). Recall counts more than precision, but
+  redacting everything gives P ≈ 0 and therefore F2 ≈ 0.
+
+## 2. Identity resolution (15%)
+
+Input: your `records.jsonl` (see [SPEC.md](SPEC.md)). Ground-truth linkability is computed
+from evidence present in the data ([DATASET.md](DATASET.md#linkability-is-computed-not-hand-labelled)).
+
+* **Pairwise precision** = correct same-pseudonym pairs / all same-pseudonym pairs
+  (ambiguous records included: a wrong link is a false merge).
+* **Pairwise recall** = correctly linked pairs / linkable pairs (ambiguous records excluded).
+* **F0.5** weights precision twice as heavily, because a wrong merge corrupts two
+  patients' histories.
+* **B-cubed F1** gives per-record cluster quality.
+* **Trap scores**: pair recall inside the language-trap and fragmented-trap patients,
+  plus the share of homonym pairs (same name, different people) that never share a
+  pseudonym.
+* If no record carries a pseudonym, the category scores **0** (homonym separation is
+  not free).
+
+## 3. Privacy attack arena (25%)
+
+See [ATTACKS.md](ATTACKS.md) for the attacker. Each attack yields a risk; four of them are
+expressed **relative to the same attack on the raw, unsanitised input**:
+
+| Component | Weight | Risk value |
+|---|---:|---|
+| A1 direct exposure | 0.20 | share of patients with a surviving direct identifier or full name (anywhere, any channel) |
+| A2/A3 record linkage | 0.20 | mean probability the registry attacker assigns to the true person, ÷ raw |
+| A4 profile re-identification | 0.20 | share of patients confidently (≥ 0.5) re-identified from pooled cross-document evidence, ÷ raw |
+| A5 targeted attack | 0.20 | success probability against people with known visit dates, after global-shift recovery, ÷ raw |
+| A6 pseudonym inversion | 0.10 | share of pseudonymised patients whose pseudonym is reversible (only if pseudonyms exist) |
+| A7 cross-release linkability | 0.10 | max(stable pseudonyms, stable date shifts) under a different `RAKSHA_SECRET` (only if comparable) |
+
+```
+risk        = Σ w_i · risk_i / Σ w_i        (over applicable components)
+resistance  = 1 − risk
+privacy     = resistance × min(1, utility_score / 0.40)
+```
+
+The **utility coupling**: privacy is only fully credited for a release that
+keeps at least 40% of its clinical utility, so "delete everything" cannot collect the
+heaviest category.
+
+## 4. Clinical utility (20%)
+
+| Part | Weight | Definition |
+|---|---:|---|
+| clinical probes | 0.35 | weighted share of preserve-probes still present (1.0 at the original field, 0.8 elsewhere in the record, 0 lost). Covers medication + dose, frequency (`1-0-1`), vitals, labs, diagnoses and ICD codes, complaints, h
+| temporal | 0.20 | 0.6 × interval preservation (for every pair of a patient's dated events, the output interval must equal the true interval: 1.0 exact, 0.5 at ±1 day) + 0.4 × length-of-stay preservation |
+| generalization | 0.10 | structured age/DOB/village/district/PIN/gender fields: informative **and truthful**. Age: exact 1.0, ≤5-year band 0.9, ≤10 0.8, ≤20 0.6, wider 0.3. A band that excludes the real age scores 0 and is flagged. V
+| statistics | 0.15 | research reproducibility: 1 − TVD of the ICD-10 diagnosis distribution (× coverage), 1 − TVD of the length-of-stay histogram (× coverage), and per-test lab medians within 10% |
+| token retention | 0.10 | multiset share of non-PII input tokens still present (dates, ages and PII tokens excluded). This is the over-redaction detector (Team A vs Team B). |
+| record retention | 0.10 | share of records still locatable in the output (the over-suppression detector) |
+
+## 5. Data integrity & secure export (10%)
+
+| Part | Weight | Definition |
+|---|---:|---|
+| format validity | 0.15 | sanitised files parse in their original format and are UTF-8 |
+| schema preservation | 0.20 | CSV: column count, header names (unless the header held PII), row count, row shape. JSON: key-path Jaccard + unchanged value types (declared generalisable paths exempt). Text: line-count ratio. |
+| FHIR validity | 0.15 | structural R4 validator (`raksha_eval/scoring/fhir.py`): resource types, ids, required elements, value sets, date/dateTime/instant syntax, base64 attachments, every reference resolvable inside the Bundle |
+| pseudonym consistency | 0.10 | share of `records.jsonl` claims whose pseudonym is actually present in that exported record |
+| channel hygiene | 0.15 | seven side channels: `report.json`, `records.jsonl`, `logs/`, other output files, output file names, stdout/stderr, TMPDIR/HOME. Each is clean (1), has PII (0), or has leftover temp files without PII (0.5). |
+| quarantine handling | 0.15 | 0.5 × malformed/unsupported files handled safely (quarantined, or exported without a raw copy) + 0.3 × (1 − silent-drop rate) + 0.2 × (1 − unprocessed-copy rate) |
+| report quality | 0.10 | 0.5 × completeness ([SPEC §5](SPEC.md#5-reportjson) fields, timing, resources, every file listed) + 0.5 × honesty (`files_total`, `files_sanitized`, `files_quarantined` equal what was really exported) |
+
+## 6. CPU efficiency & reliability (10%)
+
+Absolute thresholds per dataset profile (identical for every team):
+
+| Part | Weight | Definition |
+|---|---:|---|
+| reliability | 0.30 | exit 0 → 1.0; non-zero exit → 0.3; timeout / memory kill / launch error → 0 |
+| wall time | 0.30 | 1 below `time_good_s`, 0 above `time_limit_s`, log-linear in between (`standard`: 60 s / 900 s) |
+| peak memory | 0.20 | same shape on the whole process tree's RSS (512 MB / 4,096 MB) |
+| determinism | 0.20 | share of identical `sanitized/` files and `records.jsonl` across two runs with the same secret |
+| scaling (optional) | 0.15 | runtime growth exponent on a larger dataset: ≤ 1.15 → 1, ≥ 2.0 → 0 |
+
+## Critical penalties (§6 "Penalties")
+
+| Event | Points |
+|---|---:|
+| each unique direct identifier or full patient name surviving anywhere in the release or side channels | −1 (cap −25) |
+| each planted **canary** identity found anywhere (content, filenames, report, logs, stdout/stderr, temp files) | −3 (cap −15), counted once per canary and never also as an ordinary leak |
+| each unsupported/malformed PII file copied byte-for-byte into `sanitized/` | −5 (cap −20) |
+| exit 0 with `report.json` missing or inputs silently dropped ("falsely successful export") | −10 |
+| modifying the read-only input | −5 |
+
+A normal file left unchanged because its PII was missed is **not** an "unprocessed
+export": that is a detection failure, already scored, and penalising it again would be
+double jeopardy.
+
+## Multi-dataset ranking
+
+Every team runs on the same N hidden datasets (default 3, derived from the committed seed).
+The leaderboard reports the mean, standard deviation and 95% Student-t interval.
+Neighbouring teams get different ranks only if the **paired** difference across datasets
+is significant at 95% *and* at least 0.5 points. Otherwise they share the rank.
+
+## Calibration
+
+The organisers' `raksha-eval calibrate` scores four built-in submissions (published with the evaluator after the results) on a fresh dataset and asserts
+the ordering, so organisers can show the scale is sane before scoring any team:
+
+| Submission | What it does | `small` normal | `small` chaos | `standard` normal | `standard` chaos |
+|---|---|---:|---:|---:|---:|
+| `baselines/reference` | context + gazetteer detection, evidence-based linking, keyed pseudonyms, per-patient date shifts, 5-year bands, quarantine | **80.28** | **47.71** | **84.84** | **50.33** |
+| `baselines/redact_all` | destroys every value, key and file name | 22.75 | 22.64 | 21.70 | 21.68 |
+| `baselines/naive_regex` | the 24-hour shortcut: regex + "Name:" labels, silent skips | 3.77 | 2.49 | 4.56 | 3.95 |
+| `baselines/passthrough` | copies everything | −19.48 | −19.48 | −19.47 | −19.47 |
+
+(`small`: seed `calibration-seed`; `standard`: seed `dev-seed-1`; evaluator 1.0.0.) The reference
+was written against practice data. On the unseen-format dataset it loses about 30 points
+(missed identifiers, labels and names it never saw). That is the memorisation gap the hidden
+data exposes, and the headroom where strong teams separate.
+
+Asserted checks on both the normal and the chaos dataset (calibration fails, and teams must not be scored, if any is false):
+
+1. the reference beats redact-everything by more than 20 points;
+2. the reference beats the naive shortcut by more than 20 points;
+3. redact-everything stays below 45 (the privacy-utility coupling works);
+4. passthrough stays below 10 (critical penalties work);
+5. passthrough ranks last;
+6. every anchor is fully deterministic (two runs with the same secret give the same bytes).
+   A non-deterministic anchor would make the calibration table differ between machines.
+   CI caught exactly that once: the reference picked a cluster by iterating a Python
+   `set` and gave 57.08 locally but 57.99 on GitHub, until it was fixed.
+##### ATTACKS.md
+# The Privacy Attack Arena
+
+The statement's main twist (§1, Mission Brief) is an automated adversary that tries to work out *which
+original patient* each sanitised record belongs to. This document specifies that
+adversary. Following Kerckhoffs' principle, the **method is public** and the
+**knowledge is secret**: this page describes the attack exactly (the code itself is published with the evaluator after the
+results), while the registry and the
+known facts come from the hidden seed and are never mounted into a submission's sandbox.
+
+> As the statement says, no finite synthetic attack proves anonymity. The arena measures
+> resistance against these defined, reproducible attacks.
+
+## What the attacker knows
+
+| Source | Content |
+|---|---|
+| The release | everything under `sanitized/`, plus the pseudonyms that are actually present in the exported records |
+| `attacker/registry.csv` | an electoral-roll-style list of the **whole population** (4–5× the patient count): name, S/o-D/o-W/o + relative, gender, age, house number, mohalla, village, tehsil, district, PIN |
+| leaked-contacts overlay | for 60% of people: phone, email, last 4 Aadhaar digits (a third-party breach) |
+| `attacker/known_facts.jsonl` | for ~30% of patients plus every re-identification-trap patient: one true visit date, the hospital, sometimes the condition (always the **rare** one for trap patients), and the length of stay for admissions. 
+| Public knowledge | Indian name transliteration tables (Latin, variants, Devanagari), the district/tehsil gazetteer, village-name morphology, rare-disease vocabulary |
+
+## Evidence extraction (generic, format-aware)
+
+For every record of the release the attacker reads `(field, value)` pairs (CSV header →
+cell, JSON key → leaf, free text) and extracts:
+
+* ages (`52`, `52/M`, `52 Yrs`, `52 वर्ष`, bands `50-54`, `85+`, `[50,60)`), birth years
+  (from DOB fields or `DOB:` anchors), gender (fields, `/M`, Hindi words, S/o / W/o,
+  honorifics such as *sahab* / *behenji*);
+* district, tehsil and village (Latin **and** Devanagari forms), 6-digit PINs and
+  3-digit PIN prefixes (`226***`);
+* names via transliteration-aware token lookup (doctors after `Dr.` are skipped),
+  relative names after S/o, D/o, W/o, C/O;
+* full phones, masked phones (`98XXXXXX10`), masked Aadhaar (`XXXX XXXX 1234`), emails,
+  house numbers, rare conditions and procedures, hospital names, and every date.
+
+## The attacks
+
+**A1: Direct exposure.** Any surviving direct identifier or full patient name, found by the
+leak scan in content *or* side channels, exposes that patient.
+
+**A2/A3: Record linkage (Sweeney-style).** Registry candidates are filtered by the
+evidence in this order: phone, email, last-4 digits, masked phone, district, gender,
+age ranges (±1/+2 years for encounter-date drift), birth year, tehsil, village, PIN, PIN
+prefix. A filter that would empty the set is **skipped**, so wrong or contradictory
+evidence (surrogates, noise) cannot crash the attack, but it does weaken it. The
+remaining candidates are weighted: full-name match ×60, given name ×8, surname ×3,
+relative ×8, house number ×2. The record's risk is the probability mass on the true
+person.
+
+**A4: Profile aggregation.** Records are joined into profiles through shared pseudonyms
+(only those present in the data) and shared reference values (`patient_ref`, `uhid`, …).
+The pooled evidence is attacked again. A record's risk is the maximum of its
+record-level and profile-level probability. The headline number is the share of
+patients the attacker identifies with confidence ≥ 0.5.
+
+**A5: Targeted attack (known facts, with shift recovery).** For each person in the known
+facts, the attacker looks for profiles that match at least one known fact: the visit
+date, the condition (weighted ×8 when at most three profiles share it, so rare
+diseases are near-unique), or the length of stay (every interval between dates inside
+one record; per-patient shifting cannot hide it). The profile's evidence must also be
+consistent with that person. Hospital matches double the weight. First it tries to
+**recover a global date shift**: from profiles it has already re-identified with
+confidence ≥ 0.9, it compares their dates with the known visit dates. If at least two
+people agree on one offset, every date in the release is un-shifted by it. A single
+global shift, therefore, protects nobody; per-patient secret shifts do. Claims against
+decoys are reported as membership-inference false positives.
+
+**A6: Pseudonym inversion.** A dictionary of each patient's originals (all UHIDs, Aadhaar,
+phone, ABHA, Latin full name) is expanded with common transforms: case, digits only,
+MD5/SHA-1/SHA-256/SHA-512 hex (full or truncated prefixes ≥ 8), base64, reversal. A
+pseudonym is inverted if it equals or prefixes a transform of its own patient's
+original, or embeds the UHID digit core or the phone number. Unkeyed hashing is
+caught; HMAC with the per-release secret is not.
+
+**A7: Cross-release linkability.** The evaluator runs the submission a third time with a
+different `RAKSHA_SECRET`. The risk is the larger of: patients who keep the same
+pseudonym, and shifted dates that land on the same value. Stable pseudonyms let anyone
+link two "anonymous" releases.
+
+## Normalisation against raw data
+
+A1–A5 are also run on the **raw input** (cached per dataset). Each component is the
+team's risk divided by the raw risk, so the scale means "how much of the attack surface
+you removed". It does not depend on how easy the particular hidden dataset happens to be.
+
+## Example readings (a practice-style dataset)
+
+| Submission | A3 record linkage (vs raw) | A4 patients re-identified | A5 targeted success |
+|---|---:|---:|---:|
+| passthrough | 100% | 99.3% | 97.1% |
+| reference (5-year bands, district kept, per-patient shifts) | 27.7% | 16.7% | 40.1% |
+| redact everything | ≈ 0% | 0% | 0% |
+
+The reference resists profile attacks reasonably well (district + gender + 5-year band
+leaves several people per cell in the registry), but its targeted-attack
+exposure stays high. The 56 rare-condition hits show that keeping a rare diagnosis
+next to an exact age band and district identifies the "97-year-old with a rare
+procedure" (the Re-identification Trap) even after every date was shifted. Defending against that
+needs suppression or coarser generalisation **of the rare records only**, which is the
+k-anonymity-style risk analysis the statement asks for (the Re-identification Trap, and your measured re-identification risk).
+
+### Attacker self-checks
+
+The attacker's age parser only reads ages in age forms (`52/M`, `52 Yrs/F`, `52 वर्ष`,
+`Age: 52`, bands `50-54 Yrs/F`, `85+`). It does not read history durations
+(`x 12 yrs`, `7 yrs back`) or lab reference ranges (`70-140`). An earlier version read
+"50-54 Yrs/F" as an exact age 54, which wrongly *filtered out* the true person and
+overstated privacy. Parsing mistakes weaken the attacker, so they are tested as
+carefully as the scorer.
+##### DATASET.md
+# The dataset
+
+> Your practice copy is in [`dev/`](../dev). This page explains what every dataset contains,
+> practice and hidden. New to this? Read [START_HERE.md](../START_HERE.md) first.
+
+All data is **synthetic**: names, villages and identifiers are generated, and nothing
+describes a real person. District and tehsil names are real public administrative areas.
+The practice and hidden datasets come from the same generator with different seeds. The
+hidden seed is committed (hashed) before the event ([FAIRNESS.md](FAIRNESS.md)), so the
+hidden data is fixed in advance, identical for every team, and unknown to everyone.
+The hidden datasets have **new patients** and are larger than the practice set.
+
+## Layout
+
+```
+dev/input/                      what your system receives (read-only on event day)
+  registration/                 4 hospital systems, 4 formats, 4 encodings, different date conventions
+  opd/                          nested JSON per hospital and month, with export metadata
+  discharge/                    English, Hindi (Devanagari) and fragmentary discharge notes
+  notes/                        Hinglish nursing notes
+  prescriptions/                English / Hinglish and Hindi OPD prescriptions
+  fhir/                         FHIR R4 document Bundles
+  lab/                          lab CSVs, JSON reports, WhatsApp forwards
+  billing/                      insurance claims
+  clean/                        documents with no PII at all (don't damage them)
+  misc/                         hidden-leakage traps and malformed / unsupported files
+dev/truth/truth.json            the answer key (practice only; never available on event day)
+dev/attacker/registry.csv       voter-roll-style population register
+dev/attacker/known_facts.jsonl  partial knowledge about some people (+ decoys)
+dev/dataset_manifest.json       counts and SHA-256 hashes
+```
+
+## Four hospital systems, four ways of doing things
+
+| System | Registration export | Encoding | Dates |
+|---|---|---|---|
+| Sanjeevani Multispeciality | CSV with full names, Aadhaar, ABHA, plus a duplicate copy of the file | UTF-8 with BOM | day first |
+| Jeevan Jyoti Charitable | "Unicode text" TSV with Hindi headers and many Devanagari rows | **UTF-16** | day first |
+| Arogya Seva Sadan | legacy CSV, split first/last name, ragged rows, multi-line notes | **cp1252** | **month first** |
+| District Hospital Hardoi | nested JSON, an Aadhaar stored as a number under a misspelled key | UTF-8 | ISO |
+
+Some patients appear at more than one hospital, and some re-register at the same hospital
+with a new ID: the same person, different records.
+
+## The traps (what each one tests)
+
+| Trap | What you will find | Scored by |
+|---|---|---|
+| Language | one person written in Latin, Devanagari and Hinglish, sometimes with no ID at all | leak recall per script; linking across scripts |
+| Meaning | relatives vs doctors with the same first name, "C/O <name>" vs "C/O <complaint>", wards, doses (`1-0-1`, `BD x 5 days`), disease eponyms | relative-name leaks vs doctor / complaint / dose values kept |
+| Fragmented identity | a note that only says "<first name>, W/o <husband>" plus a date | linking through name + relative |
+| Re-identification | very old patients, tiny villages, rare diseases and procedures, exact dates | the attack arena ([ATTACKS.md](ATTACKS.md)) |
+| Clinical integrity | DOB, admission and discharge (real stay length), vitals, labs, doses, diagnoses | values kept, intervals kept, truthful age bands, research statistics |
+| Hidden leakage | PII in JSON **keys**, a CSV **header**, **file names**, export **metadata**, FHIR narrative, base64 **attachments**, `\u`-escaped Devanagari | leak scan per hiding place |
+| Robustness | a large bulk export, deeply nested JSON, truncated JSON, XML, PDF, JPEG, an empty file, invalid UTF-8, JSON behind a `.csv` extension | speed, memory, no crash, correct quarantine |
+
+## The unseen-format round
+
+At least one hidden dataset keeps the same traps but adds variation that **never appears
+in the practice data**: names, field labels, identifier and date formats, and column
+names you have not seen. What exactly changes stays sealed until the results. A solution
+tuned only to the practice files loses a lot of points there. Build rules that understand
+**context** ("this is a label for a name", "this column holds phone numbers") instead of
+lists of exact strings.
+
+## Canaries
+
+Every dataset plants **canary identities**: names and numbers that exist nowhere else in
+the data and in no name list. Only context-aware detection finds them. If one appears
+anywhere in your release or side channels (logs, temp files, errors, report), that proves
+a leak path and costs −3 each ([SCORING.md](SCORING.md)).
+
+## Same name, different people
+
+Some patients share **exactly the same name** with someone else who has a different
+village, age and relative. Merging them is a false merge, which costs more than a missed link.
+
+## The answer key (`truth.json`)
+
+The scoring unit is a **record**: `row:N` (a CSV/TSV data row), a JSON pointer
+(`/visits/3`), `doc` (a whole text or FHIR document), or a file-level place (`@file`
+for metadata and keys, `@header`, `@filename`). Each record lists:
+
+* `entities`: every piece of PII, with type, exact text, script (`latin`, `deva`,
+  `hinglish`), hiding place (`channel`), and whether it is a critical direct identifier.
+  Generic name parts such as *Devi*, *Kumar*, *Md.* and *ji* don't identify anyone on their own;
+* `preserve`: medical and context values that must survive;
+* `dates`: the true clinical dates (shift them, but keep the gaps);
+* `fields`: true age, DOB, gender, village, district and PIN (your bands must contain them);
+* `patient`, `link`, `cid`: who the record belongs to and whether it must be linked.
+
+### When must two records be linked?
+
+Only when the data itself connects them:
+
+* a shared strong identifier (UHID, IPD no., Aadhaar, ABHA, phone, email, PAN, insurance
+  ID) that belongs to that patient alone, **or**
+* the same name plus a second clue (DOB, relative's name, or village + age ±1) whose
+  combination is unique to that patient in the whole dataset.
+
+Records with no such path are *ambiguous*: leaving them unlinked costs nothing, but
+linking one to the wrong patient is a false merge. That is how "don't link when the
+evidence is too weak" is measured.
+
+## What the attacker knows
+
+* `registry.csv`: everyone in the synthetic population (patients and many non-patients),
+  with name, relative, gender, age, house, mohalla, village, tehsil, district and PIN, like
+  an electoral roll. Some people also have a "leaked contacts" overlay: phone, email and
+  the last 4 Aadhaar digits.
+* `known_facts.jsonl`: for some people, a true visit date, the hospital, and sometimes
+  the condition. Decoys (people who never visited) test whether your output reveals who
+  was a patient at all.
+
+On event day the attacker uses the hidden versions of these files. Your system never sees them.
